@@ -159,11 +159,33 @@ class VideoChanger:
         self.logger.info("STEP 2: FACE DETECTION")
         self.logger.info("="*60)
 
+        # Auto-select GPU if needed
+        gpu_id = self.config['hardware']['gpu_id']
+        if gpu_id == 'auto' and self.config['hardware']['execution_provider'] == 'cuda':
+            import os
+            from gpu_utils import select_best_gpus
+            selected_gpus = select_best_gpus(num_gpus=1)
+            gpu_id = selected_gpus[0] if selected_gpus else 0
+            # Set CUDA_VISIBLE_DEVICES to restrict to selected GPU
+            os.environ['CUDA_VISIBLE_DEVICES'] = str(gpu_id)
+            self.logger.info(f"Auto-selected GPU: {gpu_id}")
+            # After setting CUDA_VISIBLE_DEVICES, the selected GPU becomes device 0
+            gpu_id = 0
+        elif gpu_id == 'auto':
+            gpu_id = 0  # Default to 0 if not CUDA
+        else:
+            # Use specified GPU ID
+            import os
+            os.environ['CUDA_VISIBLE_DEVICES'] = str(gpu_id)
+            self.logger.info(f"Using specified GPU: {gpu_id}")
+            gpu_id = 0  # After setting CUDA_VISIBLE_DEVICES, it becomes device 0
+
         # Initialize detector
         self.face_detector = FaceDetector(
             detection_threshold=self.config['dominant_face']['detection_threshold'],
             min_face_size=self.config['dominant_face']['min_face_size'],
-            provider=self.config['hardware']['execution_provider']
+            provider=self.config['hardware']['execution_provider'],
+            gpu_id=gpu_id
         )
 
         # Detect faces
@@ -188,10 +210,16 @@ class VideoChanger:
         self.logger.info("="*60)
 
         # Initialize analyzer
+        # Get target gender if gender filter is enabled
+        target_gender = None
+        if self.config['dominant_face'].get('gender_filter', False):
+            target_gender = self.config['dominant_face'].get('target_gender')
+
         self.dominant_analyzer = DominantFaceAnalyzer(
             weight_frequency=self.config['dominant_face']['weight_frequency'],
             weight_size=self.config['dominant_face']['weight_size'],
-            weight_clarity=self.config['dominant_face']['weight_clarity']
+            weight_clarity=self.config['dominant_face']['weight_clarity'],
+            target_gender=target_gender
         )
 
         # Analyze
@@ -245,10 +273,17 @@ class VideoChanger:
 
         self.logger.info(f"Found {len(target_image_paths)} target images")
 
+        # Get target gender for filtering
+        target_gender = None
+        if self.config['dominant_face'].get('gender_filter', False):
+            target_gender = self.config['dominant_face'].get('target_gender')
+
         # Extract target faces
         self.target_faces = self.face_swapper.prepare_target_faces(
             target_image_paths,
-            self.face_detector
+            self.face_detector,
+            target_gender=target_gender,
+            use_ensemble=False  # Use all target faces instead of selecting best 5
         )
 
         if len(self.target_faces) == 0:

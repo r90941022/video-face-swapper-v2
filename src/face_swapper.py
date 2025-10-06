@@ -13,6 +13,8 @@ from pathlib import Path
 import onnxruntime
 
 from face_detector import DetectedFace
+from face_parser import OcclusionAwareFaceSwapper
+from glasses_detector import TargetFaceSelector
 
 logger = logging.getLogger(__name__)
 
@@ -47,6 +49,7 @@ class FaceSwapper:
 
         self.swapper = None
         self.enhancer = None
+        self.occlusion_aware_swapper = None
 
     def initialize(self):
         """Initialize face swapper and enhancer models"""
@@ -54,6 +57,13 @@ class FaceSwapper:
 
         # Initialize InsightFace swapper
         self._init_swapper()
+
+        # Initialize occlusion-aware wrapper (always enabled for V2)
+        logger.info("Enabling occlusion-aware face swapping")
+        self.occlusion_aware_swapper = OcclusionAwareFaceSwapper(
+            base_swapper=self,
+            use_occlusion_detection=True
+        )
 
         # Initialize enhancer if requested
         if self.use_enhancer:
@@ -166,16 +176,22 @@ class FaceSwapper:
 
     def prepare_target_faces(self,
                            target_image_paths: List[str],
-                           detector=None) -> List[DetectedFace]:
+                           detector=None,
+                           target_gender: Optional[str] = None,
+                           use_ensemble: bool = True,
+                           max_ensemble_faces: int = 5) -> List[DetectedFace]:
         """
-        Prepare target faces from images
+        Prepare target faces from images with smart selection and ensemble
 
         Args:
             target_image_paths: List of paths to target face images
             detector: FaceDetector instance (will create if None)
+            target_gender: Filter faces by gender ('M' or 'F', None to disable)
+            use_ensemble: Whether to use ensemble of best faces (V2 feature)
+            max_ensemble_faces: Maximum faces to use in ensemble
 
         Returns:
-            List of detected target faces
+            List of detected target faces (with ensemble face as first if enabled)
         """
         if detector is None:
             from face_detector import FaceDetector
@@ -183,8 +199,11 @@ class FaceSwapper:
             detector.initialize()
 
         logger.info(f"Preparing {len(target_image_paths)} target faces...")
+        if target_gender:
+            logger.info(f"Filtering target faces by gender: {target_gender}")
 
-        target_faces = []
+        # Collect all candidate faces with metadata
+        face_data_list = []
         for img_path in target_image_paths:
             img = cv2.imread(img_path)
             if img is None:
@@ -196,14 +215,99 @@ class FaceSwapper:
                 logger.warning(f"No face detected in: {img_path}")
                 continue
 
-            # Use the largest face
+            # Filter by gender if specified
+            if target_gender:
+                filtered_faces = [f for f in faces if f.gender == target_gender]
+                if len(filtered_faces) == 0:
+                    logger.warning(f"No {target_gender} face detected in: {img_path}")
+                    continue
+                faces = filtered_faces
+
+            # Use the largest face from this image
             largest_face = max(faces, key=lambda f: (f.bbox[2]-f.bbox[0]) * (f.bbox[3]-f.bbox[1]))
-            target_faces.append(largest_face)
+
+            # Extract face crop for glasses detection
+            x1, y1, x2, y2 = largest_face.bbox.astype(int)
+            face_crop = img[y1:y2, x1:x2]
+
+            face_data_list.append({
+                'face': largest_face,
+                'image': face_crop,
+                'landmarks': largest_face.landmarks,
+                'source_path': img_path
+            })
 
             logger.info(f"  ✓ Extracted face from {Path(img_path).name}")
 
-        logger.info(f"Prepared {len(target_faces)} target faces")
-        return target_faces
+        if len(face_data_list) == 0:
+            logger.warning("No target faces found!")
+            return []
+
+        # Use smart selection to pick best faces (V2 feature)
+        if use_ensemble and len(face_data_list) > 1:
+            logger.info("Using smart face selection with glasses detection...")
+            selector = TargetFaceSelector(
+                max_faces=max_ensemble_faces,
+                prefer_no_glasses=True,
+                glasses_penalty=0.5
+            )
+            best_face_data = selector.select_best_faces(face_data_list)
+
+            # Create ensemble embedding from best faces
+            if len(best_face_data) > 1:
+                logger.info(f"Creating ensemble embedding from {len(best_face_data)} best faces...")
+                ensemble_face = self.create_ensemble_face(best_face_data)
+                # Return ensemble face first, followed by individual faces
+                individual_faces = [fd['face'] for fd in best_face_data]
+                return [ensemble_face] + individual_faces
+            else:
+                # Only one face, return it
+                return [best_face_data[0]['face']]
+        else:
+            # No ensemble, return all faces
+            target_faces = [fd['face'] for fd in face_data_list]
+            logger.info(f"Prepared {len(target_faces)} target faces")
+            return target_faces
+
+    def create_ensemble_face(self, face_data_list: List[dict]) -> DetectedFace:
+        """
+        Create ensemble face by averaging embeddings from multiple faces
+
+        Args:
+            face_data_list: List of face data dicts with 'face' key
+
+        Returns:
+            DetectedFace with averaged embedding
+        """
+        embeddings = []
+        for face_data in face_data_list:
+            face = face_data['face']
+            if face.embedding is not None:
+                embeddings.append(face.embedding)
+
+        if len(embeddings) == 0:
+            logger.warning("No embeddings found for ensemble")
+            return face_data_list[0]['face']
+
+        # Average embeddings
+        avg_embedding = np.mean(embeddings, axis=0)
+
+        # Normalize (important for face recognition)
+        avg_embedding = avg_embedding / np.linalg.norm(avg_embedding)
+
+        # Create ensemble face based on first face
+        base_face = face_data_list[0]['face']
+        ensemble_face = DetectedFace(
+            bbox=base_face.bbox,
+            landmarks=base_face.landmarks,
+            confidence=base_face.confidence,
+            embedding=avg_embedding,
+            gender=base_face.gender,
+            age=base_face.age
+        )
+
+        logger.info(f"Created ensemble face from {len(embeddings)} faces")
+        return ensemble_face
 
     def swap_face(self,
                   frame: np.ndarray,
@@ -281,7 +385,13 @@ class FaceSwapper:
             target_face = target_faces[0] if target_faces else None
 
             if target_face is not None:
-                result = self.swap_face(result, source_face, target_face)
+                # Always use occlusion-aware swapper (V2 feature)
+                if self.occlusion_aware_swapper:
+                    result = self.occlusion_aware_swapper.swap_face_with_occlusion_handling(
+                        result, source_face, target_face
+                    )
+                else:
+                    result = self.swap_face(result, source_face, target_face)
 
         return result
 
